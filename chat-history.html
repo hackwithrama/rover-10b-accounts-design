@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Signup System Design Conversation</title>
+<style>
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    line-height: 1.6;
+    max-width: 900px;
+    margin: 40px auto;
+    padding: 0 20px;
+    color: #222;
+    background: #fafafa;
+  }
+  h1 { font-size: 1.8rem; margin-bottom: 0.2rem; }
+  .meta { color: #666; font-size: 0.9rem; margin-bottom: 2rem; }
+  .message {
+    margin: 1.5rem 0;
+    padding: 1rem 1.2rem;
+    border-radius: 10px;
+    background: white;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.08);
+  }
+  .user {
+    border-left: 4px solid #2563eb;
+  }
+  .assistant {
+    border-left: 4px solid #16a34a;
+  }
+  .role {
+    font-weight: 600;
+    font-size: 0.85rem;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    margin-bottom: 0.4rem;
+  }
+  .user .role { color: #2563eb; }
+  .assistant .role { color: #16a34a; }
+  pre {
+    background: #1e2937;
+    color: #e2e8f0;
+    padding: 1rem;
+    border-radius: 6px;
+    overflow-x: auto;
+    font-size: 0.85rem;
+  }
+  code {
+    background: #f1f5f9;
+    padding: 0.1rem 0.3rem;
+    border-radius: 4px;
+    font-size: 0.9em;
+  }
+  table {
+    border-collapse: collapse;
+    width: 100%;
+    margin: 1rem 0;
+  }
+  th, td {
+    border: 1px solid #e2e8f0;
+    padding: 0.5rem 0.75rem;
+    text-align: left;
+  }
+  th { background: #f8fafc; }
+</style>
+</head>
+<body>
+
+<h1>Signup System Design Conversation</h1>
+<div class="meta">10 billion accounts · Unique username & email · Fast availability checks</div>
+
+<div class="message user">
+  <div class="role">User</div>
+  <p>I am designing a signup system for 10 billion accounts where both username and email must be unique, availability check must return in milliseconds and we need to take care of memory too.<br>
+  I normally use PostgreSQL with unique index on username and email, can you do a rough math that what a single PostgreSQL server can break at?</p>
+</div>
+
+<div class="message assistant">
+  <div class="role">Assistant</div>
+  <p>Rough capacity estimates for a single well-provisioned PostgreSQL server (NVMe, 512 GB–1 TB RAM, proper tuning):</p>
+  <ul>
+    <li><strong>Storage</strong>: Unique indexes on username + email at 10B rows are roughly 3–4.5 TB (B-tree overhead).</li>
+    <li><strong>Memory</strong>: To keep indexes hot for millisecond lookups you want most of the working set in shared_buffers + OS cache → ideally 1–2 TB RAM.</li>
+    <li><strong>Write throughput</strong>: Low thousands of TPS sustained before vacuum/bloat/WAL becomes painful.</li>
+    <li><strong>Practical limit</strong>: A single primary can handle hundreds of millions of users comfortably; low billions is possible with heavy tuning but operationally fragile (backups, vacuum, failover).</li>
+  </ul>
+  <p>At 10B you almost certainly want sharding.</p>
+</div>
+
+<div class="message user">
+  <div class="role">User</div>
+  <p>If I shard the users table by username, then checking email will have to search all shards right? Instead can I keep username and email in separate sharded tables? Also if username insert works and email insert fails, won't that username get stuck?</p>
+</div>
+
+<div class="message assistant">
+  <div class="role">Assistant</div>
+  <p>Yes — separate sharded tables for username and email uniqueness is the right approach.</p>
+  <ul>
+    <li>Username claims sharded by <code>hash(username)</code></li>
+    <li>Email claims sharded by <code>hash(email)</code></li>
+  </ul>
+  <p>Each check hits exactly one shard.</p>
+  <p>Partial failure (username succeeds, email fails) is handled with a Saga-style compensation:</p>
+  <ul>
+    <li>Mark the username claim as pending.</li>
+    <li>On email failure, release/delete the username claim.</li>
+    <li>Background cleaner removes stale pending claims.</li>
+  </ul>
+</div>
+
+<div class="message user">
+  <div class="role">User</div>
+  <p>Ok, what about checking availability fast while the user is typing? Hitting the Database every time is heavy. Can I use a Bloom filter instead of putting everything in Redis? Also how much RAM would it need for 10B accounts, and what happens on restart or account delete?</p>
+</div>
+
+<div class="message assistant">
+  <div class="role">Assistant</div>
+  <p>Yes — Bloom (or better, Cuckoo) filters are a great fit.</p>
+  <table>
+    <tr><th>False positive rate</th><th>Bits/element</th><th>Total RAM (username + email)</th></tr>
+    <tr><td>1%</td><td>~9.6</td><td>~24 GB</td></tr>
+    <tr><td>0.1%</td><td>~14.4</td><td>~36 GB</td></tr>
+  </table>
+  <ul>
+    <li>“Definitely not present” → available immediately.</li>
+    <li>“Probably present” → confirm with the uniqueness store.</li>
+    <li>Never false negatives.</li>
+  </ul>
+  <p><strong>Restart</strong>: Persist the filter or rebuild from source of truth + change log.<br>
+  <strong>Deletes</strong>: Classic Bloom cannot delete (rebuild periodically). Cuckoo filter supports deletion.</p>
+</div>
+
+<div class="message user">
+  <div class="role">User</div>
+  <p>what actually stops two users from grabbing same username?</p>
+</div>
+
+<div class="message assistant">
+  <div class="role">Assistant</div>
+  <p>The unique index on the shard that owns that username.</p>
+  <p>Bloom filters / Redis only reduce load. Under concurrency the unique index serializes the inserts — one succeeds, the other gets a unique violation.</p>
+</div>
+
+<div class="message user">
+  <div class="role">User</div>
+  <p>What if same user double click signup button twice accidentally or any network error, will he / she get username already taken error?</p>
+</div>
+
+<div class="message assistant">
+  <div class="role">Assistant</div>
+  <p>Yes, without extra handling. Solution is an <strong>idempotency key</strong>:</p>
+  <ul>
+    <li>Client sends a UUID <code>request_id</code> with the signup.</li>
+    <li>Server stores the outcome of that request_id.</li>
+    <li>Retries with the same request_id return the original result instead of re-inserting.</li>
+  </ul>
+</div>
+
+<div class="message user">
+  <div class="role">User</div>
+  <p>If we start with 10 DB Shards and later need to add another server how to do it, do we need to move 10B accounts around the server?</p>
+</div>
+
+<div class="message assistant">
+  <div class="role">Assistant</div>
+  <p>No. Use <strong>consistent hashing</strong> (not <code>hash % N</code>).</p>
+  <p>Adding the 11th shard moves only ~1/11 of the data (~900M rows). Pre-splitting into many logical shards makes rebalancing even cleaner.</p>
+</div>
+
+<div class="message user">
+  <div class="role">User</div>
+  <p>do i need to lowercase my email and username?</p>
+</div>
+
+<div class="message assistant">
+  <div class="role">Assistant</div>
+  <p>Yes. Normalize (trim + lowercase + optional NFC) before uniqueness checks and inserts. Store original casing for display.</p>
+</div>
+
+<div class="message user">
+  <div class="role">User</div>
+  <p>Ok I think we covered almost everything. Can you write a clean design.md doc based on our conversation?</p>
+</div>
+
+<div class="message assistant">
+  <div class="role">Assistant</div>
+  <p>Created <code>design.md</code> summarizing the full architecture.</p>
+</div>
+
+<div class="message user">
+  <div class="role">User</div>
+  <p>Add implementation code snippets</p>
+</div>
+
+<div class="message assistant">
+  <div class="role">Assistant</div>
+  <p>Added practical code examples (initially Python) for normalization, claims + compensation, availability checks, idempotency, and consistent hashing.</p>
+</div>
+
+<div class="message user">
+  <div class="role">User</div>
+  <p>actually rust</p>
+</div>
+
+<div class="message assistant">
+  <div class="role">Assistant</div>
+  <p>Rewrote all code snippets in Rust (using sqlx, unicode-normalization, Cuckoo filter, BTreeMap consistent hashing, etc.).</p>
+</div>
+
+<div class="message user">
+  <div class="role">User</div>
+  <p>give me chat-history.html of our conversation</p>
+</div>
+
+<div class="message assistant">
+  <div class="role">Assistant</div>
+  <p>Created this HTML summary of the conversation.</p>
+</div>
+
+</body>
+</html>
